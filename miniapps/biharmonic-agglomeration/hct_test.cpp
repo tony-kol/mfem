@@ -280,13 +280,14 @@ static int Solve(ReducedHCTFESpace &fes, Coefficient &f, ParGridFunction &x)
    Vector B, X;
    a.FormLinearSystem(ess_tdof_list, x, b, A, X, B);
 
-   // HypreBoomerAMG amg(A);
+   //HypreBoomerAMG amg(A);
    OperatorJacobiSmoother M(a, ess_tdof_list);
-   // amg.SetPrintLevel(0);
+   //amg.SetPrintLevel(0);
    CGSolver cg(fes.GetComm());
    cg.SetRelTol(1e-11);
-   cg.SetMaxIter(20000);
+   cg.SetMaxIter(200000);
    cg.SetPreconditioner(M);
+   //cg.SetPreconditioner(amg);
    cg.SetOperator(A);
    cg.Mult(B, X);
    a.RecoverFEMSolution(X, b, x);

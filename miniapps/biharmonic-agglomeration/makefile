@@ -23,9 +23,9 @@ AGGLOM_OBJ = agglom.o partition.o
 .SUFFIXES:
 .PHONY: all agglom test clean
 
-all: hct_test
+all: hct_test biharmonic-agglom
 
-# Compile the agglomeration sources (there is no program using them yet)
+# Compile the agglomeration sources
 agglom: $(AGGLOM_OBJ)
 
 # Remove built-in rules
@@ -36,12 +36,16 @@ agglom: $(AGGLOM_OBJ)
 hct_test: hct_test.o $(HCT_OBJ) $(AGGLOM_OBJ)
 	$(MFEM_CXX) $(MFEM_LINK_FLAGS) $^ -o $@ $(MFEM_LIBS)
 
+# Compile the biharmonic solver with agglomeration multigrid
+biharmonic-agglom: biharmonic-agglom.o $(HCT_OBJ) $(AGGLOM_OBJ)
+	$(MFEM_CXX) $(MFEM_LINK_FLAGS) $^ -o $@ $(MFEM_LIBS)
+
 %.o: %.cpp $(MFEM_LIB_FILE) $(CONFIG_MK)
 	$(MFEM_CXX) $(MFEM_FLAGS) -c $< -o $@
 
 # Header dependencies
-hct_test.o reduced_hct.o: reduced_hct.hpp
-agglom.o: agglom.hpp
+hct_test.o reduced_hct.o biharmonic-agglom.o: reduced_hct.hpp
+agglom.o biharmonic-agglom.o: agglom.hpp
 agglom.o partition.o: partition.hpp optref.hpp
 
 test: hct_test
@@ -52,4 +56,4 @@ $(MFEM_LIB_FILE):
 	$(error The MFEM library is not built)
 
 clean:
-	rm -rf *.o *~ hct_test ParaView
+	rm -rf *.o *~ hct_test biharmonic-agglom ParaView
