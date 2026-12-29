@@ -476,7 +476,7 @@ void ExtendToInterior(const SparseMatrix &A, const std::vector<int> &idofs,
 SparseMatrix *AgglomerationProlongation(
    FiniteElementSpace &fes, const SparseMatrix &Af,
    const Array<int> &ess_tdof_list,
-   const std::vector<std::vector<int>> &agglomerates)
+   const std::vector<std::vector<int>> &agglomerates, int *num_moment_dofs)
 {
    const Mesh &mesh = *fes.GetMesh();
    const int nv = mesh.GetNV(), ndofs = fes.GetVSize();
@@ -529,6 +529,8 @@ SparseMatrix *AgglomerationProlongation(
       }
    }
 
+   const int num_vertex_dofs = nc;
+
    // Interpolation on the faces, with the moment as an additional coarse dof on
    // each face that is not straight
    DenseMatrix I;
@@ -565,6 +567,7 @@ SparseMatrix *AgglomerationProlongation(
          }
       }
    }
+   if (num_moment_dofs) { *num_moment_dofs = nc - num_vertex_dofs; }
    MFEM_VERIFY(nc > 0, "the coarse space is empty: use smaller agglomerates");
 
    // Extension to the interior of the agglomerates
@@ -629,7 +632,8 @@ AgglomerationMultigrid::AgglomerationMultigrid(
 
    const auto E = Agglomerate(*fes.GetMesh(), ncoarse, num_levels, paraview_vis);
 
-   SparseMatrix *P = AgglomerationProlongation(fes, Af, ess_tdof_list, E.back());
+   SparseMatrix *P = AgglomerationProlongation(fes, Af, ess_tdof_list, E.back(),
+                                               &num_moment_dofs);
    prolongations.Append(P);
    ownedProlongations.Append(true);
 

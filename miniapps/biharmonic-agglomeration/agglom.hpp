@@ -46,11 +46,14 @@ std::vector<std::vector<std::vector<int>>> Agglomerate(Mesh &mesh, int ncoarse, 
     @param[in] ess_tdof_list  Essential dofs of the fine space: the prolongation
                               is zero there.
     @param[in] agglomerates   Lists of the elements of each agglomerate.
+    @param[out] num_moment_dofs  If not null, the number of coarse dofs that are
+                                 moments. They are numbered after the others.
     @return The prolongation, owned by the caller. */
 SparseMatrix *AgglomerationProlongation(
    FiniteElementSpace &fes, const SparseMatrix &Af,
    const Array<int> &ess_tdof_list,
-   const std::vector<std::vector<int>> &agglomerates);
+   const std::vector<std::vector<int>> &agglomerates,
+   int *num_moment_dofs = nullptr);
 
 /** @brief Two-level multigrid based on element agglomeration, for the biharmonic
     problem discretized with reduced HCT elements.
@@ -60,6 +63,9 @@ SparseMatrix *AgglomerationProlongation(
     symmetric if there are as many pre- as post-smoothing steps. */
 class AgglomerationMultigrid : public Multigrid
 {
+private:
+   int num_moment_dofs = 0;
+
 public:
    /// Smoothers on the fine level
    enum SmootherType { GAUSS_SEIDEL = 0 };
@@ -75,6 +81,13 @@ public:
    AgglomerationMultigrid(FiniteElementSpace &fes, SparseMatrix &Af,
                           const Array<int> &ess_tdof_list, int ncoarse,
                           int num_levels, int smoother_choice, bool paraview_vis);
+
+   /// Number of coarse dofs at the coarse vertices (values and gradients)
+   int GetNumCoarseVertexDofs() const
+   { return prolongations[0]->Width() - num_moment_dofs; }
+
+   /// Number of coarse dofs that are moments on the coarse faces
+   int GetNumCoarseMomentDofs() const { return num_moment_dofs; }
 };
 } // namespace mfem
 

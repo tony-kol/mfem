@@ -128,6 +128,8 @@ int main(int argc, char *argv[])
    timer.Stop();
    cout << "fine dofs: " << A.Height()
         << ", coarse dofs: " << M.GetOperatorAtLevel(0)->Height()
+        << " (" << M.GetNumCoarseVertexDofs() << " vertex + "
+        << M.GetNumCoarseMomentDofs() << " moment)"
         << "\npreconditioner setup: " << timer.RealTime() << " s" << endl;
 
    // 4. Solve. CG requires a symmetric preconditioner, i.e. the same number of
