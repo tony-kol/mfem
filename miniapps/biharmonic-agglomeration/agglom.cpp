@@ -77,7 +77,7 @@ std::vector<std::vector<std::vector<int>>> Agglomerate(Mesh &mesh, int ncoarse, 
    // Partition the coarsest mesh.
    GridFunction p(&fes);
    p = 0;
-   Array<int> partitioning = PartitionMesh(mesh, ne_coarsest, 4);
+   Array<int> partitioning = PartitionMesh(mesh, ne_coarsest, 3);
    for (int i = 0; i < p.Size(); ++i)
    {
       p[i] = partitioning[i];

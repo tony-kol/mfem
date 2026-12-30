@@ -47,7 +47,7 @@ int main(int argc, char *argv[])
 
    const char *mesh_file = "";
    int refinements = 4;
-   int ncoarse = 16;
+   int ncoarse = 15;
    int pre_smoothing = 1; 
    int post_smoothing = 1;
    real_t rel_tol = 1e-10;
