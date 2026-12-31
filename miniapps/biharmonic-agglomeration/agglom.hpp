@@ -14,80 +14,131 @@
 
 #include "mfem.hpp"
 
+#include <memory>
 #include <vector>
 
 namespace mfem
 {
 
-/** If @a paraview_vis is true, the agglomerates of the finest level are saved in
+/** All agglomerates, on every level, are contiguous, i.e. connected through edges
+    of the mesh; see PartitionMesh().
+
+    If @a paraview_vis is true, the agglomerates are saved in
     paraview/agglomerates: the field "agglomerate" is, on each fine element, the
-    index of the agglomerate it belongs to. */
+    index of the agglomerate it belongs to. With more than two levels, the fields
+    "agglomerate_2", "agglomerate_3", ... show the agglomerates of agglomerates,
+    from finer to coarser. */
 std::vector<std::vector<std::vector<int>>> Agglomerate(Mesh &mesh, int ncoarse, int num_levels,
                                                        bool paraview_vis = false);
 
-/** @brief Prolongation from the coarse space defined by @a agglomerates to the
-    reduced HCT space @a fes.
+/** @brief A level of the agglomeration multigrid: its elements, faces, and dofs.
 
-    The coarse dofs are
+    The elements of the finest level are those of the mesh. The elements of the
+    other levels are agglomerates of elements of the next finer level.
 
-    - the value and the gradient at each coarse vertex, i.e. at the vertices where
-      three or more agglomerates meet, counting the exterior of the domain as one;
-    - on each coarse face (the polyline L between two adjacent coarse vertices)
-      that is not straight, the moment int_L eta du/deta ds, where eta is the
-      coordinate orthogonal to the chord.
+    The dofs are
 
-    The prolongation is z(xi) + eta w(xi,eta) on the coarse faces, and minimizes
-    the energy in the interior of the agglomerates. Its range contains all
-    quadratic polynomials, up to the essential boundary conditions.
+    - the value and the gradient at each vertex of the level. On all but the finest
+      level, these are the vertices where three or more elements meet, counting
+      the exterior of the domain as one, with a few additional ones;
+    - on each face that is not straight, the moment int_L eta du/deta ds, where L
+      is the face, i.e. a polyline of mesh edges between two adjacent vertices of
+      the level, and eta is the coordinate orthogonal to its chord. The faces of
+      the finest level are the mesh edges, so there are no moments there. */
+class AgglomerationLevel
+{
+public:
+   struct Face
+   {
+      std::vector<int> line;       ///< Mesh vertices, from one end to the other.
+      int elements[2] = {-1, -1};  ///< Second one is < 0 on the domain boundary.
+      int moment_dof = -1;         ///< The moment, or -1 if it is not a dof.
+   };
 
-    @param[in] fes            The fine space, on a single MPI rank.
-    @param[in] Af             The fine matrix, with or without elimination of the
-                              essential dofs.
-    @param[in] ess_tdof_list  Essential dofs of the fine space: the prolongation
-                              is zero there.
-    @param[in] agglomerates   Lists of the elements of each agglomerate.
-    @param[out] num_moment_dofs  If not null, the number of coarse dofs that are
-                                 moments. They are numbered after the others.
-    @return The prolongation, owned by the caller. */
-SparseMatrix *AgglomerationProlongation(
-   FiniteElementSpace &fes, const SparseMatrix &Af,
-   const Array<int> &ess_tdof_list,
-   const std::vector<std::vector<int>> &agglomerates,
-   int *num_moment_dofs = nullptr);
+private:
+   const Mesh *mesh = nullptr;
+   int num_elements = 0, num_dofs = 0, num_moment_dofs = 0;
+   std::vector<Face> faces;
 
-/** @brief Two-level multigrid based on element agglomeration, for the biharmonic
+   /** For each mesh vertex v, the entries 3*v (value), 3*v+1, 3*v+2 (gradient)
+       are the dofs at v, or -1 if v is not a vertex of this level, or if they are
+       essential. */
+   Array<int> vertex_dofs;
+
+public:
+   /// Empty level, to be set by Coarsen()
+   AgglomerationLevel() = default;
+
+   /** @brief The finest level.
+
+       @param[in] fes            Reduced HCT space, on a single MPI rank.
+       @param[in] ess_tdof_list  Essential dofs: prolongations are zero there. */
+   AgglomerationLevel(const FiniteElementSpace &fes,
+                      const Array<int> &ess_tdof_list);
+
+   int GetNumDofs() const { return num_dofs; }
+
+   /// Number of dofs that are moments. They are numbered after the others.
+   int GetNumMomentDofs() const { return num_moment_dofs; }
+
+   /** @brief Set @a coarse to the level whose elements are @a agglomerates, and
+       return the prolongation from it to this level.
+
+       On the coarse faces, the prolongation interpolates z(xi) + eta w(xi,eta),
+       i.e. its values and gradients at the vertices, and its moments on the
+       faces, of this level. It minimizes the energy in the interior of the
+       agglomerates. Its range contains all quadratic polynomials, up to the
+       essential boundary conditions.
+
+       @param[in]  A             The matrix on this level. On the finest one, it
+                                 can be with or without elimination of the
+                                 essential dofs.
+       @param[in]  agglomerates  Lists of the elements of each agglomerate.
+       @param[out] coarse        The coarse level. */
+   std::unique_ptr<SparseMatrix> Coarsen(
+      const SparseMatrix &A, const std::vector<std::vector<int>> &agglomerates,
+      AgglomerationLevel &coarse) const;
+};
+
+/** @brief Multigrid based on element agglomeration, for the biharmonic
     problem discretized with reduced HCT elements.
 
-    The coarse problem is solved with a direct solver. The number of smoothing
-    steps on the fine level can be set with SetCycleType(); the preconditioner is
-    symmetric if there are as many pre- as post-smoothing steps. */
+    Level 0 is the coarsest level, where a direct solver is used. The type of the
+    cycle and the number of smoothing steps on the other levels can be set with
+    SetCycleType(); the preconditioner is symmetric if there are as many pre- as
+    post-smoothing steps.
+
+    All prolongations and smoothers, and all operators except for the finest one,
+    are owned. */
 class AgglomerationMultigrid : public Multigrid
 {
 private:
-   int num_moment_dofs = 0;
+   Array<int> num_moment_dofs; // on each level
 
 public:
-   /// Smoothers on the fine level
+   /// Smoothers on all levels but the coarsest one
    enum SmootherType { GAUSS_SEIDEL = 0 };
 
    /** @param[in] fes              The fine space, on a single MPI rank.
        @param[in] Af               The fine matrix, after elimination of the
                                    essential dofs. Not owned.
        @param[in] ess_tdof_list    Essential dofs of the fine space.
-       @param[in] ncoarse          Number of fine elements per agglomerate.
-       @param[in] num_levels       Number of levels: must be 2.
+       @param[in] ncoarse          Number of elements, of the next finer
+                                   level, per agglomerate.
+       @param[in] num_levels       Number of levels, at least 2.
        @param[in] smoother_choice  See SmootherType.
        @param[in] paraview_vis     Save the agglomerates, see Agglomerate(). */
    AgglomerationMultigrid(FiniteElementSpace &fes, SparseMatrix &Af,
                           const Array<int> &ess_tdof_list, int ncoarse,
                           int num_levels, int smoother_choice, bool paraview_vis);
 
-   /// Number of coarse dofs at the coarse vertices (values and gradients)
-   int GetNumCoarseVertexDofs() const
-   { return prolongations[0]->Width() - num_moment_dofs; }
+   /// Number of dofs of a coarse level at its vertices (values and gradients)
+   int GetNumCoarseVertexDofs(int level = 0) const
+   { return operators[level]->Height() - num_moment_dofs[level]; }
 
-   /// Number of coarse dofs that are moments on the coarse faces
-   int GetNumCoarseMomentDofs() const { return num_moment_dofs; }
+   /// Number of dofs of a coarse level that are moments on its faces
+   int GetNumCoarseMomentDofs(int level = 0) const
+   { return num_moment_dofs[level]; }
 };
 } // namespace mfem
 

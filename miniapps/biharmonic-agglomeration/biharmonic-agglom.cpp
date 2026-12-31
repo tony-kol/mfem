@@ -15,12 +15,13 @@
 //
 // Sample runs:  biharmonic-agglom
 //               biharmonic-agglom -r 6 -nc 32 -pre 2 -post 2
+//               biharmonic-agglom -r 6 -nc 8 -l 4 -w
 //               biharmonic-agglom -m ../../data/star.mesh -r 3
 //
 // Description:  Solves Delta^2 u = f with the clamped boundary conditions
 //               u = du/dn = 0, discretized with reduced HCT elements. The linear
-//               system is solved with CG, preconditioned by a two-level
-//               multigrid based on element agglomeration.
+//               system is solved with CG, preconditioned by a multigrid
+//               based on element agglomeration, with two or more levels.
 //
 //               By default, the domain is the unit square, and f is such that
 //               u = sin(pi x)^2 sin(pi y)^2. If a mesh is given, f = 1.
@@ -48,6 +49,8 @@ int main(int argc, char *argv[])
    const char *mesh_file = "";
    int refinements = 4;
    int ncoarse = 15;
+   int levels = 2;
+   bool w_cycle = false;
    int pre_smoothing = 1; 
    int post_smoothing = 1;
    real_t rel_tol = 1e-10;
@@ -61,7 +64,12 @@ int main(int argc, char *argv[])
    args.AddOption(&refinements, "-r", "--refine",
                   "Number of uniform refinements.");
    args.AddOption(&ncoarse, "-nc", "--ncoarse",
-                  "Number of fine elements per agglomerate.");
+                  "Number of elements, of the next finer level, per "
+                  "agglomerate.");
+   args.AddOption(&levels, "-l", "--levels",
+                  "Number of multigrid levels, including the finest one.");
+   args.AddOption(&w_cycle, "-w", "--w-cycle", "-v", "--v-cycle",
+                  "Type of the multigrid cycle.");
    args.AddOption(&pre_smoothing, "-pre", "--pre-smoothing",
                   "Number of pre-smoothing steps.");
    args.AddOption(&post_smoothing, "-post", "--post-smoothing",
@@ -122,15 +130,23 @@ int main(int argc, char *argv[])
    // 3. Preconditioner
    StopWatch timer;
    timer.Start();
-   AgglomerationMultigrid M(fes, A, ess_tdof_list, ncoarse, 2,
+   AgglomerationMultigrid M(fes, A, ess_tdof_list, ncoarse, levels,
                             AgglomerationMultigrid::GAUSS_SEIDEL, paraview);
-   M.SetCycleType(Multigrid::CycleType::VCYCLE, pre_smoothing, post_smoothing);
+   M.SetCycleType(w_cycle ? Multigrid::CycleType::WCYCLE
+                  : Multigrid::CycleType::VCYCLE, pre_smoothing, post_smoothing);
    timer.Stop();
-   cout << "fine dofs: " << A.Height()
-        << ", coarse dofs: " << M.GetOperatorAtLevel(0)->Height()
-        << " (" << M.GetNumCoarseVertexDofs() << " vertex + "
-        << M.GetNumCoarseMomentDofs() << " moment)"
-        << "\npreconditioner setup: " << timer.RealTime() << " s" << endl;
+   for (int l = levels - 1; l >= 0; l--)
+   {
+      cout << "level " << l << ": " << M.GetOperatorAtLevel(l)->Height()
+           << " dofs";
+      if (l < levels - 1)
+      {
+         cout << " (" << M.GetNumCoarseVertexDofs(l) << " vertex + "
+              << M.GetNumCoarseMomentDofs(l) << " moment)";
+      }
+      cout << endl;
+   }
+   cout << "preconditioner setup: " << timer.RealTime() << " s" << endl;
 
    // 4. Solve. CG requires a symmetric preconditioner, i.e. the same number of
    //    pre- and post-smoothing steps.

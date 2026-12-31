@@ -29,21 +29,40 @@ namespace mfem
 namespace
 {
 
-/// Save the piecewise constant function "agglomerate", whose value on each
-/// element is the index of the macro-element, in @a macros, it belongs to.
-void SaveAgglomerates(Mesh &mesh, const std::vector<std::vector<int>> &macros)
+/// Save the agglomerates in @a E, see Agglomerate(), as piecewise constant
+/// functions on the fine mesh: one for each time the elements are agglomerated.
+void SaveAgglomerates(Mesh &mesh,
+                      const std::vector<std::vector<std::vector<int>>> &E)
 {
    L2_FECollection fec(0, mesh.Dimension());
    FiniteElementSpace fes(&mesh, &fec);
-   GridFunction agglomerate(&fes);
-   for (size_t m = 0; m < macros.size(); m++)
-   {
-      for (int el : macros[m]) { agglomerate(el) = m; }
-   }
-
    ParaViewDataCollection dc("agglomerates", &mesh);
    dc.SetPrefixPath("paraview");
-   dc.RegisterField("agglomerate", &agglomerate);
+
+   // Index of the current agglomerate of each fine element
+   Array<int> index(mesh.GetNE());
+   for (int i = 0; i < index.Size(); i++) { index[i] = i; }
+
+   const int num_levels = E.size();
+   std::vector<std::unique_ptr<GridFunction>> fields;
+   for (int l = num_levels - 1; l > 0; l--)
+   {
+      std::map<int, int> parent;
+      for (size_t m = 0; m < E[l].size(); m++)
+      {
+         for (int child : E[l][m]) { parent[child] = m; }
+      }
+      fields.emplace_back(new GridFunction(&fes));
+      for (int i = 0; i < index.Size(); i++)
+      {
+         index[i] = parent.at(index[i]);
+         (*fields.back())(i) = index[i];
+      }
+      const int times = num_levels - l;
+      dc.RegisterField("agglomerate" +
+                       (times == 1 ? "" : "_" + std::to_string(times)),
+                       fields.back().get());
+   }
    dc.Save();
 }
 
@@ -77,24 +96,27 @@ std::vector<std::vector<std::vector<int>>> Agglomerate(Mesh &mesh, int ncoarse, 
    // Partition the coarsest mesh.
    GridFunction p(&fes);
    p = 0;
-   Array<int> partitioning = PartitionMesh(mesh, ne_coarsest, 3);
+   Array<int> partitioning = PartitionMesh(mesh, ne_coarsest, 4);
    for (int i = 0; i < p.Size(); ++i)
    {
       p[i] = partitioning[i];
    }
 
+   // The number of parts can differ from ne_coarsest, see PartitionMesh()
+   const int num_coarsest = partitioning.Max() + 1;
+
    // Store partitioning into E
    std::vector<int> coarse_vec;
-   for (int i = 0; i < ne_coarsest; ++i)
+   for (int i = 0; i < num_coarsest; ++i)
    {
       coarse_vec.push_back(0);
    }
    E[0].push_back(coarse_vec);
-   int total_new_macros = ne_coarsest;
+   int total_new_macros = num_coarsest;
 
    // Iterate through each level, and populate E. 
    int j = 1;
-   int ej = ne_coarsest;
+   int ej = num_coarsest;
    std::vector<std::vector<int>> macro_el_last;
    while (j < num_levels)
    {
@@ -118,7 +140,7 @@ std::vector<std::vector<std::vector<int>>> Agglomerate(Mesh &mesh, int ncoarse, 
          Array<int> subset(num_fine_in_macro);
          for (int i=0; i<num_fine_in_macro; i++) {subset[i] = macro_elements[e][i];}
 
-         Array<int> partitioning = PartitionMesh(mesh, ncoarse, 3, subset); // partition this macro element
+         Array<int> partitioning = PartitionMesh(mesh, ncoarse, 4, subset); // partition this macro element
 
          // number elements this macro element was partitioned into
          int new_macros_in_subset = (j+1 != num_levels) ? partitioning.Max() + 1 : macro_elements[e].size(); 
@@ -165,7 +187,7 @@ std::vector<std::vector<std::vector<int>>> Agglomerate(Mesh &mesh, int ncoarse, 
       
    }
 
-   if (paraview_vis) { SaveAgglomerates(mesh, E[j-1]); }
+   if (paraview_vis) { SaveAgglomerates(mesh, E); }
 
    return E;
 }
@@ -177,26 +199,33 @@ namespace
 /// Sparse row of the prolongation: pairs (coarse dof, coefficient).
 using SparseRow = std::vector<std::pair<int, real_t>>;
 
-/** @brief Split the polyline @a line at its vertex farthest from the chord [a,b]
-    between its end points, until this distance is at most |b-a|.
+/// Consecutive faces of a level: face i connects the vertices i and i+1.
+struct FaceChain
+{
+   std::vector<int> faces, vertices;
+};
+
+/** @brief Split @a chain at its vertex farthest from the chord [a,b] between its
+    end points, until this distance is at most |b-a|.
 
     The interpolation on a coarse face uses coordinates scaled by the length of
-    the chord, so it is undefined on closed polylines (a = b), and unstable if
-    the chord is short compared to the polyline. The vertices where the polyline
-    is split become additional coarse vertices. */
-void SplitPolyline(const Mesh &mesh, const std::vector<int> &line,
-                   std::vector<std::vector<int>> &faces)
+    the chord, so it is undefined on closed chains (a = b), and unstable if the
+    chord is short compared to the chain. The vertices where the chain is split
+    become additional coarse vertices. */
+void SplitChain(const Mesh &mesh, const FaceChain &chain,
+                std::vector<FaceChain> &chains)
 {
-   const real_t *a = mesh.GetVertex(line.front());
-   const real_t *b = mesh.GetVertex(line.back());
+   const std::vector<int> &f = chain.faces, &v = chain.vertices;
+   const real_t *a = mesh.GetVertex(v.front());
+   const real_t *b = mesh.GetVertex(v.back());
    const real_t t[2] = {b[0] - a[0], b[1] - a[1]};
    const real_t tt = t[0]*t[0] + t[1]*t[1];
 
    int split = -1;
    real_t max_dist2 = tt;
-   for (int i = 1; i + 1 < (int) line.size(); i++)
+   for (int i = 1; i + 1 < (int) v.size(); i++)
    {
-      const real_t *c = mesh.GetVertex(line[i]);
+      const real_t *c = mesh.GetVertex(v[i]);
       const real_t d[2] = {c[0] - a[0], c[1] - a[1]};
       real_t s = (tt > 0.0) ? (d[0]*t[0] + d[1]*t[1])/tt : 0.0;
       s = std::min(std::max(s, real_t(0.0)), real_t(1.0));
@@ -205,76 +234,82 @@ void SplitPolyline(const Mesh &mesh, const std::vector<int> &line,
       if (dist2 > max_dist2) { max_dist2 = dist2; split = i; }
    }
 
-   if (split < 0) { faces.push_back(line); return; }
-   SplitPolyline(mesh, {line.begin(), line.begin() + split + 1}, faces);
-   SplitPolyline(mesh, {line.begin() + split, line.end()}, faces);
+   if (split < 0) { chains.push_back(chain); return; }
+   SplitChain(mesh, {{f.begin(), f.begin() + split},
+      {v.begin(), v.begin() + split + 1}
+   }, chains);
+   SplitChain(mesh, {{f.begin() + split, f.end()},
+      {v.begin() + split, v.end()}
+   }, chains);
 }
 
 /** @brief Find the coarse faces of the agglomerates.
 
-    The skeleton consists of the fine edges between different agglomerates, and
-    of those on the domain boundary. The coarse vertices are the vertices where
-    more than two skeleton edges meet, i.e. where three or more agglomerates meet
+    The skeleton consists of the faces between different agglomerates, and of
+    those on the domain boundary. The coarse vertices are the vertices where more
+    than two skeleton faces meet, i.e. where three or more agglomerates meet
     (counting the exterior of the domain as one). They cut the skeleton into
-    polylines, the coarse faces, see also SplitPolyline().
+    chains, the coarse faces, see also SplitChain().
 
-    Each face is shared by the agglomerates on its two sides, and is listed once.
+    Each coarse face is shared by the agglomerates on its two sides, and is listed
+    once.
 
     @param[in]  mesh         The fine mesh.
+    @param[in]  faces        The faces of the level that is agglomerated.
     @param[in]  part         Index of the agglomerate of each element.
-    @param[out] faces        Vertices of each face, from one end to the other.
+    @param[out] chains       The coarse faces.
     @param[out] on_skeleton  Whether each vertex is on the skeleton. */
-void FindCoarseFaces(const Mesh &mesh, const Array<int> &part,
-                     std::vector<std::vector<int>> &faces,
+void FindCoarseFaces(const Mesh &mesh,
+                     const std::vector<AgglomerationLevel::Face> &faces,
+                     const Array<int> &part, std::vector<FaceChain> &chains,
                      Array<bool> &on_skeleton)
 {
-   // In 2D, edges and faces have the same numbers
-   const int nv = mesh.GetNV(), nedges = mesh.GetNumFaces();
-   std::vector<std::vector<int>> vertex_edges(nv); // skeleton edges only
-   Array<int> ev;
-   for (int e = 0; e < nedges; e++)
+   const int nv = mesh.GetNV(), nf = faces.size();
+   std::vector<std::vector<int>> vertex_faces(nv); // skeleton faces only
+   for (int f = 0; f < nf; f++)
    {
-      int el1, el2;
-      mesh.GetFaceElements(e, &el1, &el2);
-      if (el2 >= 0 && part[el1] == part[el2]) { continue; }
-      mesh.GetEdgeVertices(e, ev);
-      vertex_edges[ev[0]].push_back(e);
-      vertex_edges[ev[1]].push_back(e);
+      const int *el = faces[f].elements;
+      if (el[1] >= 0 && part[el[0]] == part[el[1]]) { continue; }
+      vertex_faces[faces[f].line.front()].push_back(f);
+      vertex_faces[faces[f].line.back()].push_back(f);
    }
 
    on_skeleton.SetSize(nv);
-   for (int v = 0; v < nv; v++) { on_skeleton[v] = !vertex_edges[v].empty(); }
+   for (int v = 0; v < nv; v++) { on_skeleton[v] = !vertex_faces[v].empty(); }
 
-   Array<bool> visited(nedges);
+   Array<bool> visited(nf);
    visited = false;
-   faces.clear();
+   chains.clear();
 
-   // Follow the skeleton from v, along edge e, to the next coarse vertex, or
+   // Follow the skeleton from v, along face f, to the next coarse vertex, or
    // back to v
-   auto Trace = [&](const int v, int e)
+   auto Trace = [&](const int v, int f)
    {
-      std::vector<int> line(1, v);
+      FaceChain chain;
+      chain.vertices.push_back(v);
       while (true)
       {
-         visited[e] = true;
-         mesh.GetEdgeVertices(e, ev);
-         const int w = (ev[0] == line.back()) ? ev[1] : ev[0];
-         line.push_back(w);
-         const std::vector<int> &we = vertex_edges[w];
-         if (w == v || we.size() != 2) { break; }
-         e = (we[0] == e) ? we[1] : we[0];
+         visited[f] = true;
+         const std::vector<int> &line = faces[f].line;
+         const int w = (line.front() == chain.vertices.back()) ? line.back()
+                       : line.front();
+         chain.faces.push_back(f);
+         chain.vertices.push_back(w);
+         const std::vector<int> &wf = vertex_faces[w];
+         if (w == v || wf.size() != 2) { break; }
+         f = (wf[0] == f) ? wf[1] : wf[0];
       }
-      SplitPolyline(mesh, line, faces);
+      SplitChain(mesh, chain, chains);
    };
 
-   // First the polylines between coarse vertices, then the remaining edges,
-   // which form closed polylines without coarse vertices
+   // First the chains between coarse vertices, then the remaining faces, which
+   // form closed chains without coarse vertices
    for (int pass = 0; pass < 2; pass++)
    {
       for (int v = 0; v < nv; v++)
       {
-         if (pass == 0 && vertex_edges[v].size() <= 2) { continue; }
-         for (int e : vertex_edges[v]) { if (!visited[e]) { Trace(v, e); } }
+         if (pass == 0 && vertex_faces[v].size() <= 2) { continue; }
+         for (int f : vertex_faces[v]) { if (!visited[f]) { Trace(v, f); } }
       }
    }
 }
@@ -310,6 +345,7 @@ private:
    }
 
 public:
+   /// @a face lists the vertices of the polyline, from one end to the other
    FaceInterpolation(const Mesh &mesh, const std::vector<int> &face)
    {
       const real_t *va = mesh.GetVertex(face.front());
@@ -399,6 +435,39 @@ public:
          }
       }
    }
+
+   /** @brief Compute the matrix, @a I, that maps the same input as in Eval() to
+       the moment of uhat on another face, @a sub, with the vertices @a line,
+
+          int_line eta' duhat/deta' ds,
+
+       where (xi',eta') are the coordinates of @a sub. */
+   void EvalMoment(const Mesh &mesh, const FaceInterpolation &sub,
+                   const std::vector<int> &line, real_t (&I)[7]) const
+   {
+      for (real_t &c : I) { c = 0.0; }
+      DenseMatrix Iq;
+      for (size_t i = 0; i + 1 < line.size(); i++)
+      {
+         const real_t *p = mesh.GetVertex(line[i]);
+         const real_t *q = mesh.GetVertex(line[i+1]);
+         const real_t ds = std::hypot(q[0] - p[0], q[1] - p[1])/std::sqrt(sub.tt);
+
+         // Simpson's rule is exact: eta' is linear and grad(uhat) quadratic
+         for (int k = 0; k < 3; k++)
+         {
+            const real_t s = 0.5*k, w = (k == 1 ? 4.0 : 1.0)*ds/6.0;
+            const real_t x[2] = {(1.0 - s)*p[0] + s*q[0], (1.0 - s)*p[1] + s*q[1]};
+            real_t xi, eta;
+            sub.ToLocal(x, xi, eta);
+            Eval(x, Iq);
+            for (int j = 0; j < 7; j++)
+            {
+               I[j] += w*eta*(sub.n[0]*Iq(1,j) + sub.n[1]*Iq(2,j));
+            }
+         }
+      }
+   }
 };
 
 /** @brief Extend the prolongation to the interior of an agglomerate, by energy
@@ -406,9 +475,10 @@ public:
 
     The basis functions of the interior dofs vanish outside of the agglomerate.
     Therefore, A_ii and A_ib are blocks of the global matrix. A_ii is SPD, since
-    these functions are in H^2_0 of the agglomerate.
+    these functions are in H^2_0 of the agglomerate. This holds on all levels,
+    since the spaces are nested.
 
-    @param[in]     A     The fine matrix.
+    @param[in]     A     The matrix of the level that is agglomerated.
     @param[in]     idofs The interior dofs of the agglomerate.
     @param[in,out] rows  Rows of P: those of the dofs on the boundary of the
                          agglomerate are used, those of @a idofs are set. */
@@ -473,125 +543,204 @@ void ExtendToInterior(const SparseMatrix &A, const std::vector<int> &idofs,
 
 } // namespace
 
-SparseMatrix *AgglomerationProlongation(
-   FiniteElementSpace &fes, const SparseMatrix &Af,
-   const Array<int> &ess_tdof_list,
-   const std::vector<std::vector<int>> &agglomerates, int *num_moment_dofs)
+AgglomerationLevel::AgglomerationLevel(const FiniteElementSpace &fes,
+                                       const Array<int> &ess_tdof_list)
+   : mesh(fes.GetMesh())
 {
-   const Mesh &mesh = *fes.GetMesh();
-   const int nv = mesh.GetNV(), ndofs = fes.GetVSize();
-
-   MFEM_VERIFY(mesh.Dimension() == 2 && mesh.SpaceDimension() == 2,
+   MFEM_VERIFY(mesh->Dimension() == 2 && mesh->SpaceDimension() == 2,
                "a 2D mesh is required");
    MFEM_VERIFY(std::string(fes.FEColl()->Name()) == "ReducedHCT_2D" &&
-               ndofs == 3*nv, "a scalar reduced HCT space is required");
-   MFEM_VERIFY(Af.Height() == ndofs && Af.Width() == ndofs && Af.Finalized(),
-               "invalid fine matrix");
+               fes.GetVSize() == 3*mesh->GetNV(),
+               "a scalar reduced HCT space is required");
 #ifdef MFEM_USE_MPI
    const auto *pfes = dynamic_cast<const ParFiniteElementSpace *>(&fes);
    MFEM_VERIFY(!pfes || pfes->GetNRanks() == 1,
                "the agglomeration multigrid does not support multiple ranks");
 #endif
 
-   Array<bool> ess(ndofs);
-   ess = false;
-   for (int i : ess_tdof_list) { ess[i] = true; }
+   num_elements = mesh->GetNE();
+   num_dofs = fes.GetVSize();
 
-   Array<int> part(mesh.GetNE());
+   // In 2D, edges and faces have the same numbers
+   faces.resize(mesh->GetNumFaces());
+   Array<int> ev;
+   for (size_t f = 0; f < faces.size(); f++)
+   {
+      mesh->GetEdgeVertices(f, ev);
+      faces[f].line = {ev[0], ev[1]};
+      mesh->GetFaceElements(f, &faces[f].elements[0], &faces[f].elements[1]);
+   }
+
+   // The dofs of vertex v are 3*v (value), 3*v+1, 3*v+2 (gradient)
+   vertex_dofs.SetSize(num_dofs);
+   for (int i = 0; i < num_dofs; i++) { vertex_dofs[i] = i; }
+   for (int i : ess_tdof_list) { vertex_dofs[i] = -1; }
+}
+
+std::unique_ptr<SparseMatrix> AgglomerationLevel::Coarsen(
+   const SparseMatrix &A, const std::vector<std::vector<int>> &agglomerates,
+   AgglomerationLevel &coarse) const
+{
+   MFEM_VERIFY(A.Height() == num_dofs && A.Width() == num_dofs && A.Finalized(),
+               "invalid matrix");
+
+   Array<int> part(num_elements);
    part = -1;
    for (size_t m = 0; m < agglomerates.size(); m++)
    {
       for (int el : agglomerates[m]) { part[el] = m; }
    }
-   MFEM_VERIFY(part.Size() == 0 || part.Min() >= 0,
+   MFEM_VERIFY(num_elements == 0 || part.Min() >= 0,
                "some elements are not in any agglomerate");
 
-   std::vector<std::vector<int>> faces;
+   std::vector<FaceChain> chains;
    Array<bool> on_skeleton;
-   FindCoarseFaces(mesh, part, faces, on_skeleton);
+   FindCoarseFaces(*mesh, faces, part, chains, on_skeleton);
 
-   // Coarse dofs at the coarse vertices, except for the essential ones. The dofs
-   // of vertex v of the fine mesh are 3*v (value), 3*v+1, 3*v+2 (gradient).
-   std::vector<SparseRow> rows(ndofs);
-   Array<int> coarse_dof(ndofs);
-   coarse_dof = -1;
+   coarse.mesh = mesh;
+   coarse.num_elements = agglomerates.size();
+   coarse.vertex_dofs.SetSize(vertex_dofs.Size());
+   coarse.vertex_dofs = -1;
+   coarse.faces.clear();
+   coarse.faces.resize(chains.size());
+
+   std::vector<SparseRow> rows(num_dofs);
    int nc = 0;
-   for (const auto &face : faces)
+
+   // Coarse dofs at the coarse vertices, except for the essential ones
+   for (const FaceChain &chain : chains)
    {
-      for (int v : {face.front(), face.back()})
+      for (int v : {chain.vertices.front(), chain.vertices.back()})
       {
          for (int i = 3*v; i < 3*v + 3; i++)
          {
-            if (ess[i] || coarse_dof[i] >= 0) { continue; }
-            rows[i].emplace_back(nc, 1.0);
-            coarse_dof[i] = nc++;
+            if (vertex_dofs[i] < 0 || coarse.vertex_dofs[i] >= 0) { continue; }
+            rows[vertex_dofs[i]].emplace_back(nc, 1.0);
+            coarse.vertex_dofs[i] = nc++;
          }
       }
    }
-
    const int num_vertex_dofs = nc;
 
-   // Interpolation on the faces, with the moment as an additional coarse dof on
-   // each face that is not straight
+   // Interpolation on the coarse faces, with the moment as an additional coarse
+   // dof on each face that is not straight
    DenseMatrix I;
-   for (const auto &face : faces)
+   for (size_t f = 0; f < chains.size(); f++)
    {
-      const int a = face.front(), b = face.back();
-      bool all_ess = true;
-      for (size_t k = 1; k + 1 < face.size(); k++)
-      {
-         for (int c = 0; c < 3; c++) { all_ess = all_ess && ess[3*face[k]+c]; }
-      }
-      if (all_ess) { continue; } // also if there are no interior vertices
+      const std::vector<int> &sub = chains[f].faces, &v = chains[f].vertices;
+      const int ns = sub.size();
+      Face &face = coarse.faces[f];
 
-      const FaceInterpolation interp(mesh, face);
+      // Join the polylines of the faces in the chain
+      face.line.push_back(v[0]);
+      for (int k = 0; k < ns; k++)
+      {
+         const std::vector<int> &line = faces[sub[k]].line;
+         if (line.front() == v[k])
+         {
+            face.line.insert(face.line.end(), line.begin() + 1, line.end());
+         }
+         else
+         {
+            face.line.insert(face.line.end(), line.rbegin() + 1, line.rend());
+         }
+      }
+      for (int s = 0; s < 2; s++)
+      {
+         const int el = faces[sub[0]].elements[s];
+         face.elements[s] = (el >= 0) ? part[el] : -1;
+      }
+
+      // Dofs of this level inside of the coarse face
+      bool have_dofs = false;
+      for (int k = 0; k < ns; k++)
+      {
+         have_dofs = have_dofs || faces[sub[k]].moment_dof >= 0;
+         for (int c = 0; c < 3 && k > 0; c++)
+         {
+            have_dofs = have_dofs || vertex_dofs[3*v[k]+c] >= 0;
+         }
+      }
+      if (!have_dofs) { continue; }
+
+      const FaceInterpolation interp(*mesh, face.line);
+      if (!interp.IsStraight()) { face.moment_dof = nc++; }
+      if (ns == 1)
+      {
+         // The face is not changed by the agglomeration
+         rows[faces[sub[0]].moment_dof].emplace_back(face.moment_dof, 1.0);
+         continue;
+      }
+
       int cdofs[7];
       for (int c = 0; c < 3; c++)
       {
-         cdofs[c] = coarse_dof[3*a+c];
-         cdofs[3+c] = coarse_dof[3*b+c];
+         cdofs[c] = coarse.vertex_dofs[3*v.front()+c];
+         cdofs[3+c] = coarse.vertex_dofs[3*v.back()+c];
       }
-      cdofs[6] = interp.IsStraight() ? -1 : nc++;
+      cdofs[6] = face.moment_dof;
 
-      for (size_t k = 1; k + 1 < face.size(); k++)
+      for (int k = 0; k < ns; k++)
       {
-         interp.Eval(mesh.GetVertex(face[k]), I);
-         for (int c = 0; c < 3; c++)
+         if (k > 0)
          {
-            const int i = 3*face[k] + c;
-            if (ess[i]) { continue; }
+            interp.Eval(mesh->GetVertex(v[k]), I);
+            for (int c = 0; c < 3; c++)
+            {
+               const int i = vertex_dofs[3*v[k]+c];
+               for (int j = 0; j < 7 && i >= 0; j++)
+               {
+                  if (cdofs[j] >= 0) { rows[i].emplace_back(cdofs[j], I(c,j)); }
+               }
+            }
+         }
+         const Face &sub_face = faces[sub[k]];
+         if (sub_face.moment_dof >= 0)
+         {
+            real_t Im[7];
+            interp.EvalMoment(*mesh, FaceInterpolation(*mesh, sub_face.line),
+                              sub_face.line, Im);
             for (int j = 0; j < 7; j++)
             {
-               if (cdofs[j] >= 0) { rows[i].emplace_back(cdofs[j], I(c,j)); }
+               if (cdofs[j] < 0) { continue; }
+               rows[sub_face.moment_dof].emplace_back(cdofs[j], Im[j]);
             }
          }
       }
    }
-   if (num_moment_dofs) { *num_moment_dofs = nc - num_vertex_dofs; }
-   MFEM_VERIFY(nc > 0, "the coarse space is empty: use smaller agglomerates");
+   coarse.num_dofs = nc;
+   coarse.num_moment_dofs = nc - num_vertex_dofs;
+   MFEM_VERIFY(nc > 0, "the coarse space is empty: use smaller agglomerates, or "
+               "fewer levels");
 
-   // Extension to the interior of the agglomerates
-   Array<int> ev;
-   Array<bool> visited(nv);
+   // Extension to the interior of the agglomerates. The interior dofs are the
+   // moments on the faces, and the dofs at the vertices, that are not on the
+   // skeleton.
+   std::vector<std::vector<int>> interior_dofs(agglomerates.size());
+   Array<bool> visited(mesh->GetNV());
    visited = false;
-   for (const auto &agglomerate : agglomerates)
+   for (const Face &face : faces)
    {
-      std::vector<int> idofs;
-      for (int el : agglomerate)
+      const int m = part[face.elements[0]];
+      for (int v : {face.line.front(), face.line.back()})
       {
-         mesh.GetElementVertices(el, ev);
-         for (int v : ev)
+         if (on_skeleton[v] || visited[v]) { continue; }
+         visited[v] = true;
+         for (int i = 3*v; i < 3*v + 3; i++)
          {
-            if (on_skeleton[v] || visited[v]) { continue; }
-            visited[v] = true;
-            for (int c = 0; c < 3; c++) { idofs.push_back(3*v + c); }
+            if (vertex_dofs[i] >= 0) { interior_dofs[m].push_back(vertex_dofs[i]); }
          }
       }
-      ExtendToInterior(Af, idofs, rows);
+      if (face.moment_dof >= 0 && face.elements[1] >= 0 &&
+          part[face.elements[1]] == m)
+      {
+         interior_dofs[m].push_back(face.moment_dof);
+      }
    }
+   for (const auto &idofs : interior_dofs) { ExtendToInterior(A, idofs, rows); }
 
-   SparseMatrix *P = new SparseMatrix(ndofs, nc);
-   for (int i = 0; i < ndofs; i++)
+   std::unique_ptr<SparseMatrix> P(new SparseMatrix(num_dofs, nc));
+   for (int i = 0; i < num_dofs; i++)
    {
       for (const auto &entry : rows[i]) { P->Add(i, entry.first, entry.second); }
    }
@@ -625,31 +774,60 @@ AgglomerationMultigrid::AgglomerationMultigrid(
    FiniteElementSpace &fes, SparseMatrix &Af, const Array<int> &ess_tdof_list,
    int ncoarse, int num_levels, int smoother_choice, bool paraview_vis)
 {
-   MFEM_VERIFY(num_levels == 2, "only two levels are supported");
+   MFEM_VERIFY(num_levels >= 2, "at least two levels are required");
    MFEM_VERIFY(smoother_choice == GAUSS_SEIDEL, "unknown smoother");
-   MFEM_VERIFY(ncoarse >= 1 && ncoarse <= fes.GetNE(),
-               "invalid number of elements per agglomerate");
+   MFEM_VERIFY(ncoarse >= 1, "invalid number of elements per agglomerate");
+   MFEM_VERIFY(std::pow(ncoarse, num_levels - 1) <= fes.GetNE(),
+               "the mesh is too coarse for " << num_levels << " levels with "
+               << ncoarse << " elements per agglomerate");
 
+   // E[l+1] lists the elements of level l+1 in each element of level l
    const auto E = Agglomerate(*fes.GetMesh(), ncoarse, num_levels, paraview_vis);
 
-   SparseMatrix *P = AgglomerationProlongation(fes, Af, ess_tdof_list, E.back(),
-                                               &num_moment_dofs);
-   prolongations.Append(P);
-   ownedProlongations.Append(true);
+   operators.SetSize(num_levels);
+   smoothers.SetSize(num_levels);
+   prolongations.SetSize(num_levels - 1);
+   ownedOperators.SetSize(num_levels);
+   ownedSmoothers.SetSize(num_levels);
+   ownedProlongations.SetSize(num_levels - 1);
+   ownedOperators = true;
+   ownedOperators[num_levels - 1] = false; // Af
+   ownedSmoothers = true;
+   ownedProlongations = true;
+   num_moment_dofs.SetSize(num_levels);
 
-   // Coarse level: A_c = P^T A_f P. The "smoother" of level 0 is the coarse
-   // solver, which has to be accurate for a two-level method.
-   SparseMatrix *Ac = RAP(*P, Af, *P);
+   height = width = Af.Height();
+
+   // From the finest to the coarsest level. The matrices are A_l = P^T A_{l+1} P,
+   // where P is the prolongation from level l to level l+1.
+   SparseMatrix *A = &Af;
+   operators[num_levels - 1] = A;
+   num_moment_dofs[num_levels - 1] = 0;
+   AgglomerationLevel level(fes, ess_tdof_list);
+   for (int l = num_levels - 2; l >= 0; l--)
+   {
+      AgglomerationLevel coarse;
+      SparseMatrix *P = level.Coarsen(*A, E[l + 1], coarse).release();
+      prolongations[l] = P;
+      A = RAP(*P, *A, *P);
+      operators[l] = A;
+      num_moment_dofs[l] = coarse.GetNumMomentDofs();
+      level = std::move(coarse);
+   }
+
+   // Post-smoothing uses the transpose, i.e. backward Gauss-Seidel, so the cycle
+   // is symmetric if the numbers of pre- and post-smoothing steps are equal.
+   for (int l = 1; l < num_levels; l++)
+   {
+      smoothers[l] = new GSSmoother(static_cast<SparseMatrix &>(*operators[l]),
+                                    GSSmoother::FORWARD);
+   }
+
+   // The "smoother" of level 0 is the coarse solver
 #ifdef MFEM_USE_SUITESPARSE
-   Solver *coarse_solver = new UMFPackSolver(*Ac);
+   smoothers[0] = new UMFPackSolver(*A);
 #else
-   Solver *coarse_solver = new DenseCoarseSolver(*Ac);
+   smoothers[0] = new DenseCoarseSolver(*A);
 #endif
-   AddLevel(Ac, coarse_solver, true, true);
-
-   // Fine level. Post-smoothing uses the transpose, i.e. backward Gauss-Seidel,
-   // so the cycle is symmetric if the numbers of pre- and post-smoothing steps
-   // are equal.
-   AddLevel(&Af, new GSSmoother(Af, GSSmoother::FORWARD), false, true);
 }
 } // namespace mfem

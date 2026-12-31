@@ -18,6 +18,12 @@
 namespace mfem
 {
 
+/** @brief Partition the elements of @a mesh, or a @a subset of them, with METIS.
+
+    All parts are nonempty and contiguous, i.e. connected through edges (faces in
+    3D). The parts are numbered consecutively from 0. Their number can differ from
+    @a npart: it can be smaller, if there are fewer elements or if METIS returns
+    empty parts, and larger, if the mesh or the subset is not connected. */
 Array<int> PartitionMesh(Mesh &mesh,
                          const int npart, const int part_method,
                          OptRef<Array<int>> subset = NullOpt);
